@@ -5,8 +5,12 @@
 
 #include <OpenScanLib.h>
 
+#include <atomic>
+#include <condition_variable>
 #include <map>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 class OpenScan;
@@ -53,8 +57,17 @@ class OpenScan : public CCameraBase<OpenScan> {
     OSc_AcqTemplate *acqTemplate_;
 
     std::vector<void *> snappedImages_; // Memory manually managed
-    OSc_Acquisition *sequenceAcquisition_;
     bool sequenceAcquisitionStopOnOverflow_;
+
+    // Polling for completion is a workaround for OpenScanLib not providing a
+    // callback when an acquisition finishes.
+    std::thread sequenceThread_;
+    std::mutex sequenceMutex_;
+    std::condition_variable sequenceStopCondition_;
+    bool sequenceStopRequested_; // Protected by sequenceMutex_
+    // True until AcqFinished() has returned, so that a late shutter close
+    // cannot interfere with a subsequent snap or sequence.
+    std::atomic<bool> sequenceActive_;
 
   private: // Pre-init config
     std::map<std::string, OSc_Device *> clockDevices_;
@@ -140,6 +153,8 @@ class OpenScan : public CCameraBase<OpenScan> {
     int GenerateProperties(OSc_Setting **settings, size_t count,
                            OSc_Device *device);
     void DiscardPreviouslySnappedImages();
+    bool IsLSMRunning();
+    void FinalizeSequenceWhenDone(OSc_Acquisition *acq);
 };
 
 // Magnifier for scaling pixel size with respect to resolution and zoom change

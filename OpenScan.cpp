@@ -3,6 +3,7 @@
 #include "ModuleInterface.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -63,7 +64,8 @@ MODULE_API void DeleteDevice(MM::Device *device) { delete device; }
 
 OpenScan::OpenScan()
     : nextAdHocErrorCode_(MIN_ADHOC_ERROR_CODE), oscLSM_(0), acqTemplate_(0),
-      sequenceAcquisition_(0), sequenceAcquisitionStopOnOverflow_(false) {
+      sequenceAcquisitionStopOnOverflow_(false), sequenceStopRequested_(false),
+      sequenceActive_(false) {
     const char *paths[] = {
         ".",
         std::getenv("MICROMANAGER_PATH"), // Cf. pymmcore-plus
@@ -692,59 +694,91 @@ static bool SequenceFrameCallback(OSc_Acquisition *acq, uint32_t chan,
 
 int OpenScan::StartSequenceAcquisition(long count, double,
                                        bool stopOnOverflow) {
-    // I cannot think of a reasonable situation
-    // when IsCapturing is false while sequenceAcquisition_ is true.
-    // possibly it means previous live mode is not stopped properly
-    // anyway remove sequenceAcquisition_ from if ocndition for now
-    // TODO: need to fully test whether this change is valid?
     if (IsCapturing())
         return DEVICE_CAMERA_BUSY_ACQUIRING;
 
     if (count < 1)
         return DEVICE_OK;
 
+    // Join the thread of any previous sequence that was never stopped.
+    StopSequenceAcquisition();
+
     OSc_Acquisition *acq;
     OSc_RichError *err = OSc_Acquisition_Create(&acq, acqTemplate_);
+    if (err)
+        return AdHocErrorCode(err);
 
     err = OSc_Acquisition_SetData(acq, this);
     if (err)
-        return AdHocErrorCode(err);
+        goto error;
+
     err = OSc_Acquisition_SetNumberOfFrames(acq, count);
     if (err)
-        return AdHocErrorCode(err);
+        goto error;
 
     err = OSc_Acquisition_SetFrameCallback(acq, SequenceFrameCallback);
     if (err)
-        return AdHocErrorCode(err);
+        goto error;
 
     err = OSc_Acquisition_Arm(acq);
     if (err)
-        return AdHocErrorCode(err);
+        goto error;
+
     GetCoreCallback()->PrepareForAcq(this);
 
     err = OSc_Acquisition_Start(acq);
-    if (err)
-        return AdHocErrorCode(err);
+    if (err) {
+        OSc_Acquisition_Stop(acq);
+        GetCoreCallback()->AcqFinished(this, DEVICE_OK);
+        goto error;
+    }
 
-    sequenceAcquisition_ = acq;
     sequenceAcquisitionStopOnOverflow_ = stopOnOverflow;
+    sequenceStopRequested_ = false;
+    sequenceActive_ = true;
+    sequenceThread_ =
+        std::thread(&OpenScan::FinalizeSequenceWhenDone, this, acq);
+
+    return DEVICE_OK;
+
+error:
+    int errCode = AdHocErrorCode(err);
+    OSc_Acquisition_Destroy(acq);
+    return errCode;
+}
+
+int OpenScan::StopSequenceAcquisition() {
+    if (!sequenceThread_.joinable())
+        return DEVICE_OK;
+
+    {
+        std::lock_guard<std::mutex> lock(sequenceMutex_);
+        sequenceStopRequested_ = true;
+    }
+    sequenceStopCondition_.notify_one();
+    sequenceThread_.join();
 
     return DEVICE_OK;
 }
 
-int OpenScan::StopSequenceAcquisition() {
-    if (!oscLSM_)
-        return DEVICE_OK;
+void OpenScan::FinalizeSequenceWhenDone(OSc_Acquisition *acq) {
+    // Do not use OSc_Acquisition_Wait() here: it does not support the
+    // acquisition being stopped from another thread during the wait.
+    const auto pollInterval = std::chrono::milliseconds(50);
+    {
+        std::unique_lock<std::mutex> lock(sequenceMutex_);
+        while (!sequenceStopCondition_.wait_for(
+            lock, pollInterval, [this] { return sequenceStopRequested_; })) {
+            if (!IsLSMRunning())
+                break;
+        }
+    }
 
-    if (!IsCapturing() || !sequenceAcquisition_)
-        return DEVICE_OK;
+    OSc_Acquisition_Stop(acq);
+    OSc_Acquisition_Destroy(acq);
 
-    OSc_RichError *err = OSc_Acquisition_Stop(sequenceAcquisition_);
     GetCoreCallback()->AcqFinished(this, DEVICE_OK);
-    err = OSc_Acquisition_Destroy(sequenceAcquisition_);
-    sequenceAcquisition_ = 0;
-
-    return DEVICE_OK;
+    sequenceActive_ = false;
 }
 
 bool OpenScan::SendSequenceImage(OSc_Acquisition *, uint32_t chan,
@@ -780,12 +814,14 @@ bool OpenScan::SendSequenceImage(OSc_Acquisition *, uint32_t chan,
     unsigned height = GetImageHeight();
     unsigned bytesPerPixel = GetImageBytesPerPixel();
     unsigned char *p = static_cast<unsigned char *>(pixels);
-    int err = GetCoreCallback()->InsertImage(
-        this, p, width, height, bytesPerPixel, md.Serialize());
+    int err = GetCoreCallback()->InsertImage(this, p, width, height,
+                                             bytesPerPixel, md.Serialize());
     return err == DEVICE_OK;
 }
 
-bool OpenScan::IsCapturing() {
+bool OpenScan::IsCapturing() { return sequenceActive_ || IsLSMRunning(); }
+
+bool OpenScan::IsLSMRunning() {
     if (!oscLSM_)
         return false;
 
